@@ -9,6 +9,7 @@ If these show a change for better or worse, the scenario gets more. All count.
 Usage:
   python3 evals/compare.py --old main --out ~/skill-evals
   python3 evals/compare.py --old main --out ~/skill-evals --only 02 --only 26
+  python3 evals/compare.py --old main --out ~/skill-evals --model codex:MODEL --judge codex:MODEL
   python3 evals/compare.py --list
 
 Exit code 0: something improved and nothing got worse. 3: no measurable change.
@@ -26,6 +27,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
@@ -178,7 +180,8 @@ def measure(reply: dict) -> dict:
     found = {"input_tokens": usage.get("input_tokens"), "cache_write_tokens": usage.get("cache_creation_input_tokens"),
              "cache_read_tokens": usage.get("cache_read_input_tokens"), "output_tokens": usage.get("output_tokens"),
              "seconds": reply["duration_ms"] / 1000 if "duration_ms" in reply else None,
-             "turns": reply.get("num_turns"), "cost_usd": reply.get("total_cost_usd"), "files": reply.get("files")}
+             "turns": reply.get("num_turns"), "cost_usd": reply.get("total_cost_usd"),
+             "credits": reply.get("credits"), "files": reply.get("files")}
     return {k: v for k, v in found.items() if v is not None}
 
 
@@ -202,15 +205,154 @@ def ask_claude(prompt: str, cwd: Path, model: str, schema: dict | None = None, r
     return reply
 
 
+def run_agent(command: list[str], prompt: str, cwd: Path) -> tuple[list[dict], str, float]:
+    """Send the prompt to a command that prints JSON lines. Return the events, the error text and the seconds."""
+    if not shutil.which(command[0]):
+        raise Stopped(f"the command {command[0]} is not installed or not in PATH")
+    start = time.monotonic()
+    try:
+        done = subprocess.run(command, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired as exc:
+        raise Stopped("no reply within 10 minutes") from exc
+    problem = (done.stderr or done.stdout or "no output").strip()[-300:]
+    try:
+        events = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    except ValueError as exc:
+        raise Stopped(problem) from exc
+    if done.returncode:
+        raise Stopped(problem)
+    return events, problem, time.monotonic() - start
+
+
+def read_grades(text: str) -> dict | None:
+    """Return the judge's JSON from a reply, or None if a field is missing or has the wrong type."""
+    try:
+        value = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        rows = value["checks"]
+        good = all(type(r["number"]) is int and type(r["happened"]) is bool and type(r["reason"]) is str for r in rows)
+    except (ValueError, KeyError, TypeError):
+        return None
+    return value if good else None
+
+
+# Codex reads files with shell commands. This profile lets them read the session folder and system tools only.
+CODEX_LIMITS = {
+    "default_permissions": '"skill-eval"',
+    "permissions.skill-eval.filesystem": '{":minimal"="read",":slash_tmp"="deny",":tmpdir"="deny",":workspace_roots"={"."="read"}}',
+    "approval_policy": '"never"',
+    "project_doc_max_bytes": "0",
+    "skills.include_instructions": "false",
+}
+CODEX_OFF = ("apps", "plugins", "hooks", "browser_use", "browser_use_external", "in_app_browser", "computer_use",
+             "image_generation")
+
+
+def ask_codex(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
+    """Run one fresh Codex session without personal settings, skills, memories, network or files outside `cwd`."""
+    command = ["codex", "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--strict-config",
+               "--skip-git-repo-check", "--no-subagents", "--no-read-memories", "--web-search", "disabled", "--model", model]
+    for key, value in CODEX_LIMITS.items():
+        command += ["-c", f"{key}={value}"]
+    for feature in CODEX_OFF:
+        command += ["--disable", feature]
+    if read:
+        prompt = ("Read files with simple shell commands such as `cat skill/SKILL.md`. That counts as reading. "
+                  f"Use the shell for nothing else.\n{prompt}")
+    with tempfile.TemporaryDirectory(prefix="skill-eval-schema-") as temp:
+        if schema:
+            path = Path(temp) / "schema.json"
+            path.write_text(json.dumps(schema), encoding="utf-8")
+            command += ["--output-schema", str(path)]
+        events, problem, seconds = run_agent([*command, "-"], prompt, cwd)
+    items = [e["item"] for e in events if e.get("type") == "item.completed"]
+    texts = [i["text"] for i in items if i.get("type") == "agent_message"]
+    ends = [e for e in events if e.get("type") == "turn.completed"]
+    if not texts or not ends:
+        raise Stopped(problem)
+    usage = ends[-1].get("usage") or {}
+    cached, written = usage.get("cached_input_tokens", 0), usage.get("cache_write_input_tokens", 0)
+    reply = {"result": texts[-1], "duration_ms": seconds * 1000}
+    if "input_tokens" in usage:  # Codex counts cached tokens as input. Claude lists them apart.
+        reply["usage"] = {"input_tokens": usage["input_tokens"] - cached - written, "cache_read_input_tokens": cached,
+                          "cache_creation_input_tokens": written, "output_tokens": usage.get("output_tokens")}
+    if schema:
+        reply["structured_output"] = read_grades(texts[-1])
+    if read:
+        commands = [i["command"] for i in items if i.get("type") == "command_execution" and i.get("exit_code") == 0]
+        names = sorted((str(p.relative_to(cwd)) for p in cwd.rglob("*") if p.is_file()), key=len)
+        reply["files"] = list(dict.fromkeys(n for c in commands for n in names if n.removeprefix("skill/") in c))
+    return reply
+
+
+def ask_kiro(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
+    """Run one fresh Kiro session with an agent that has no shell, network, steering or files outside `cwd`."""
+    name = "reader" if read else "writer"
+    tools = ["read", "glob", "grep"] if read else []
+    # Kiro asks before it reads another path. No one can answer here, so it refuses.
+    agent = {"name": name, "description": "Assistant", "prompt": "Follow the user's request.", "tools": tools,
+             "allowedTools": [], "mcpServers": {}, "includeMcpJson": False, "resources": [], "hooks": {},
+             "toolsSettings": {tool: {"allowedPaths": ["./**"]} for tool in tools}}
+    path = cwd / ".kiro" / "agents" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(f".{threading.get_ident()}.tmp")
+    partial.write_text(json.dumps(agent), encoding="utf-8")
+    partial.replace(path)
+    if schema:
+        prompt += f"\n\nReply with JSON only. It must match this schema:\n{json.dumps(schema)}"
+    events, problem, _ = run_agent(["kiro-cli", "chat", "--output-format", "stream-json", "--agent-engine", "v2",
+                                    "--agent", name, "--model", model], prompt, cwd)
+    ends = [e["data"] for e in events if e.get("type") == "runFinished"]
+    if not ends or ends[-1].get("status") != "success":
+        raise Stopped(problem)
+    text, opened = "", []
+    for update in (e["data"].get("update") or {} for e in events if e.get("type") == "sessionUpdate"):
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            text += update["content"].get("text") or ""
+        elif kind == "tool_call":
+            text = ""  # Text before a tool call is not the final message.
+        elif kind == "tool_call_update" and update.get("kind") == "read" and update.get("status") == "completed":
+            opened += [place["path"] for place in update.get("locations") or []]
+    reply = {"result": ends[-1]["finalText"] if not ends[-1].get("finalTextTruncated") else text}
+    for data in (e["data"] for e in events if e.get("type") == "metadata" and "meteringUsage" in e["data"]):
+        reply["credits"] = sum(row["value"] for row in data["meteringUsage"])
+        reply["duration_ms"] = data["turnDurationMs"]
+    if schema:
+        reply["structured_output"] = read_grades(reply["result"])
+    if read:
+        root = cwd.resolve()
+        paths = [(root / p).resolve() for p in opened]
+        reply["files"] = list(dict.fromkeys(str(p.relative_to(root)) if p.is_relative_to(root) else str(p) for p in paths))
+    return reply
+
+
+AGENTS = {"claude": ask_claude, "codex": ask_codex, "kiro": ask_kiro}
+
+
+def ask_agent(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
+    """Send the prompt to the agent named before the colon, as in codex:MODEL. A plain name is a Claude model."""
+    agent, colon, name = model.partition(":")
+    if not colon or agent not in AGENTS:  # Some Claude model IDs contain a colon.
+        return ask_claude(prompt, cwd, model, schema=schema, read=read)
+    return AGENTS[agent](prompt, cwd, name, schema=schema, read=read)
+
+
 class Runner:
-    def __init__(self, out: Path, model: str, judge: str, ask=ask_claude) -> None:
+    def __init__(self, out: Path, model: str, judge: str, ask=ask_agent) -> None:
         self.cache = out / "cache"
         self.cache.mkdir(parents=True, exist_ok=True)
         self.model, self.judge_model, self.ask = model, judge, ask
         self.cost = 0.0
         self.calls = 0
+        self.unpriced = 0
         self.lock = threading.Lock()
         self.stop = threading.Event()
+
+    def price(self) -> str:
+        known = f"estimated at ${self.cost:.2f}"
+        if not self.unpriced:
+            return known
+        return "no price reported" if self.unpriced == self.calls else f"{known} without {self.unpriced} calls that report no price"
 
     def _cached(self, kind: str, identity: list, make) -> dict:
         name = hashlib.sha256(json.dumps([kind, *identity], ensure_ascii=False).encode()).hexdigest()[:32]
@@ -225,8 +367,9 @@ class Runner:
             self.stop.set()
             raise
         with self.lock:
-            self.cost += cost
+            self.cost += cost or 0
             self.calls += 1
+            self.unpriced += cost is None
         partial = path.with_suffix(f".{threading.get_ident()}.tmp")
         partial.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
         partial.replace(path)
@@ -241,12 +384,12 @@ class Runner:
                   f"what you would do. Reply to the user in one final message.\n{situation}\n"
                   f"User request:\n{scenario.prompt}")
 
-        def make() -> tuple[dict, float]:
+        def make() -> tuple[dict, float | None]:
             reply = self.ask(prompt, folder, self.model, read=True)
             text = str(reply.get("result") or "").strip()
             if not text:
                 raise Stopped(f"{scenario.key}: empty answer")
-            return {"scenario": scenario.key, "answer": text, "measures": measure(reply)}, float(reply.get("total_cost_usd") or 0)
+            return {"scenario": scenario.key, "answer": text, "measures": measure(reply)}, reply.get("total_cost_usd")
 
         attached = [hashlib.sha256((folder / name).read_bytes()).hexdigest()
                     for name in re.findall(r"\./(fixtures/\S+)", scenario.situation)]
@@ -266,11 +409,12 @@ class Runner:
             "Judge content only. Do not reward length or style. Return each item number once with a reason under 20 words.\n\n"
             f"<request>\n{scenario.situation}\n{scenario.prompt}\n</request>\n\n<reply>\n{answer}\n</reply>\n\nItems:\n{listed}")
 
-        def make() -> tuple[dict, float]:
-            cost = 0.0
+        def make() -> tuple[dict, float | None]:
+            cost = None
             for _ in range(3):  # A model can skip an item. A refused call still stops the run.
                 reply = self.ask(prompt, folder, self.judge_model, schema=SCHEMA)
-                cost += float(reply.get("total_cost_usd") or 0)
+                if reply.get("total_cost_usd") is not None:
+                    cost = (cost or 0) + reply["total_cost_usd"]
                 rows = (reply.get("structured_output") or {}).get("checks") or []
                 if sorted(r["number"] for r in rows) == list(range(1, len(checks) + 1)):
                     return {"scenario": scenario.key, "checks": rows}, cost
@@ -338,6 +482,8 @@ def measure_lines(results: list[dict]) -> list[str]:
             values = [(mean("input_tokens", "cache_write_tokens", "cache_read_tokens"), "{:,.0f}"),
                       (mean("output_tokens"), "{:,.0f}"), (mean("seconds"), "{:.0f}"),
                       (mean("turns"), "{:.1f}"), (mean("cost_usd"), "${:.3f}")]
+            if values[-1][0] is None:
+                values[-1] = mean("credits"), "{:.2f} credits"
             cells = " | ".join("n/a" if v is None else form.format(v) for v, form in values)
             lines.append(f"| {r['key']} | {arm} | {len(runs)} of {len(r['final'][arm])} | {cells} |")
             logged = [m["files"] for m in runs if "files" in m]
@@ -362,7 +508,7 @@ def write_report(path: Path, args, results: list[dict], runner: Runner) -> None:
              f"Old `{args.old}` met {total('old')} of the checks per scenario on average. New `{args.new}` met {total('new')}.",
              f"Answers: {args.model}. Judge: {args.judge}. {len(results)} scenarios. "
              f"{sum(r['confirmed'] for r in results)} got at least {args.repeats} fresh answers per version.",
-             f"New calls in this run: {runner.calls}, estimated at ${runner.cost:.2f}.", "",
+             f"New calls in this run: {runner.calls}, {runner.price()}.", "",
              "| Scenario | Old | New | Answers per version | Result |", "|---|---:|---:|---:|---|"]
     for r in results:
         final = r["final"]
@@ -431,8 +577,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--new", default="worktree", help="Git ref of the changed skill (default: files in this checkout)")
     ap.add_argument("--out", type=Path, help="Folder outside this checkout for answers and reports")
     ap.add_argument("--only", action="append", default=[], metavar="PREFIX", help="Run scenarios that start with this text")
-    ap.add_argument("--model", default="sonnet", help="Model that answers (default: sonnet)")
-    ap.add_argument("--judge", default="opus", help="Model that judges (default: opus)")
+    ap.add_argument("--model", default="sonnet", help="Model that answers (default: sonnet). Use codex:MODEL or kiro:MODEL for another agent")
+    ap.add_argument("--judge", default="opus", help="Model that judges (default: opus). Takes the same prefixes as --model")
     ap.add_argument("--repeats", type=int, default=5, help="Fresh answers per version if the first pass differs (default: 5)")
     ap.add_argument("--more", type=int, default=15,
                     help="Further answers per version if those show a change. All count (default: 15)")
@@ -468,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
     (out / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     write_report(out / "report.md", args, results, runner)
     label, code = verdict(results)
-    print(f"{label}. {out / 'report.md'}. {runner.calls} new calls, about ${runner.cost:.2f}.")
+    print(f"{label}. {out / 'report.md'}. {runner.calls} new calls, {runner.price()}.")
     return code
 
 

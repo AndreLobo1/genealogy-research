@@ -2,6 +2,10 @@
 
 This history covers changes to the skill since March 2026. You can read it offline. The links open the original reviews and commits on GitHub.
 
+## 2026-12-26
+
+- The eval runner can now use Codex or Kiro for the answers, the grades or both. Write `--model codex:MODEL` or `--judge kiro:MODEL`. A session reads only its own folder and loads no personal settings.
+
 ## 2026-12-24
 
 - The eval report now shows tokens, time, turns, cost and opened files per answer. The verdict does not use them. Answers saved before this change still count, without these values.

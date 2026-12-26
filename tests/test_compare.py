@@ -298,5 +298,112 @@ class TestAsk(unittest.TestCase):
                 self.ask(events, code=code)
 
 
+class TestOtherAgents(unittest.TestCase):
+    GRADES = {"checks": [{"number": 1, "happened": True, "reason": "ok"}]}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cwd = Path(temp.name).resolve()
+        for name in ("skill/SKILL.md", "skill/references/a.md", "fixtures/b.txt"):
+            (self.cwd / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.cwd / name).write_text("x")
+
+    def ask(self, model, events, code=0, installed=True, **given):
+        text = "\n".join(map(json.dumps, events))
+        with mock.patch.object(ev.shutil, "which", return_value="/bin/x" if installed else None), \
+                mock.patch.object(ev.subprocess, "run",
+                                  return_value=Namespace(stdout=text, stderr="usage limit", returncode=code)) as run:
+            reply = ev.ask_agent("Hi", self.cwd, model, **given)
+        return reply, run.call_args[0][0], run.call_args[1]["input"]
+
+    def codex(self, text="Done"):
+        def ran(command, code):
+            return {"type": "item.completed", "item": {"type": "command_execution", "command": command, "exit_code": code}}
+
+        return [{"type": "thread.started"}, {"type": "item.completed", "item": {"type": "agent_message", "text": "Reading."}},
+                ran("cat skill/SKILL.md", 0), ran("cd skill && cat references/a.md SKILL.md", 0), ran("cat fixtures/b.txt", 1),
+                {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 7}}]
+
+    def kiro(self, text="Done", status="success", cut=False):
+        def update(**given):
+            return {"type": "sessionUpdate", "data": {"update": given}}
+
+        return [{"type": "runStarted", "data": {}}, {"type": "metadata", "data": {"contextUsagePercentage": 1}},
+                update(sessionUpdate="agent_message_chunk", content={"text": "Reading."}), update(sessionUpdate="tool_call", kind="read"),
+                update(sessionUpdate="tool_call_update", kind="read", status="completed",
+                       locations=[{"path": str(self.cwd / "skill/SKILL.md")}, {"path": "skill/references/a.md"}]),
+                update(sessionUpdate="tool_call_update", kind="read", status="failed", locations=[{"path": "/etc/hosts"}]),
+                update(sessionUpdate="agent_message_chunk", content={"text": text[:2]}),
+                update(sessionUpdate="agent_message_chunk", content={"text": text[2:]}),
+                {"type": "metadata", "data": {"meteringUsage": [{"value": 0.25}, {"value": 0.5}], "turnDurationMs": 2000}},
+                {"type": "runFinished", "data": {"status": status, "finalText": text[:1] if cut else text, "finalTextTruncated": cut}}]
+
+    def test_codex_reply_effort_and_limits(self):
+        reply, command, prompt = self.ask("codex:m", self.codex(), read=True)
+        found = ev.measure(reply)
+        self.assertGreaterEqual(found.pop("seconds"), 0)
+        self.assertEqual(reply["result"], "Done")
+        self.assertEqual(found, {"input_tokens": 40, "cache_write_tokens": 0, "cache_read_tokens": 60, "output_tokens": 7,
+                                 "files": ["skill/SKILL.md", "skill/references/a.md"]})
+        self.assertEqual(command[command.index("--model") + 1], "m")
+        for part in ("--ignore-user-config", "--strict-config", "--ephemeral", "--no-read-memories"):
+            self.assertIn(part, command)
+        limits = next(c for c in command if c.startswith("permissions."))
+        for part in ('":slash_tmp"="deny"', '":tmpdir"="deny"', '":workspace_roots"={"."="read"}'):
+            self.assertIn(part, limits)
+        self.assertNotIn("write", limits)
+        self.assertTrue(prompt.endswith("Hi"))
+
+    def test_codex_judge_gets_the_schema(self):
+        reply, command, prompt = self.ask("codex:m", self.codex(json.dumps(self.GRADES)), schema=ev.SCHEMA)
+        self.assertEqual((reply["structured_output"], prompt), (self.GRADES, "Hi"))
+        self.assertIn("--output-schema", command)
+
+    def test_kiro_reply_effort_and_limits(self):
+        for cut in (False, True):
+            reply, command, _ = self.ask("kiro:m", self.kiro(cut=cut), read=True)
+            self.assertEqual(reply["result"], "Done")
+            self.assertEqual(ev.measure(reply), {"seconds": 2.0, "credits": 0.75,
+                                                 "files": ["skill/SKILL.md", "skill/references/a.md"]})
+        self.assertFalse([part for part in command if "trust" in part])
+        agent = json.loads((self.cwd / ".kiro/agents/reader.json").read_text())
+        self.assertEqual((agent["tools"], agent["allowedTools"], agent["resources"]), (["read", "glob", "grep"], [], []))
+        self.assertEqual({str(v) for v in agent["toolsSettings"].values()}, {"{'allowedPaths': ['./**']}"})
+
+    def test_kiro_judge_has_no_tools_and_bad_grades_count_as_none(self):
+        reply, _, prompt = self.ask("kiro:m", self.kiro(f"```json\n{json.dumps(self.GRADES)}\n```"), schema=ev.SCHEMA)
+        self.assertEqual(reply["structured_output"], self.GRADES)
+        self.assertIn('"happened"', prompt)
+        self.assertEqual(json.loads((self.cwd / ".kiro/agents/writer.json").read_text())["tools"], [])
+        for text in ("No JSON", "{}", '{"checks": [{"number": 1}]}', '{"checks": [{"number": 1, "happened": "yes", "reason": ""}]}'):
+            with self.subTest(text=text):
+                self.assertIsNone(ev.read_grades(text))
+
+    def test_failures_stop_the_run(self):
+        for model, events, given in (("codex:m", self.codex(), {"code": 1}), ("codex:m", self.codex()[:-1], {}),
+                                     ("codex:m", self.codex(), {"installed": False}), ("kiro:m", self.kiro(status="error"), {}),
+                                     ("kiro:m", self.kiro()[:-1], {})):
+            with self.subTest(model=model, given=given), self.assertRaises(ev.Stopped):
+                self.ask(model, events, **given)
+
+    def test_other_names_go_to_claude(self):
+        for model in ("sonnet", "us.anthropic.claude-v1:0"):
+            with mock.patch.object(ev, "ask_claude", return_value={}) as claude:
+                ev.ask_agent("Hi", self.cwd, model)
+            self.assertEqual(claude.call_args[0][2], model)
+
+    def test_report_does_not_call_an_unknown_price_zero(self):
+        runner = ev.Runner(self.cwd / "out", "kiro:m", "opus")
+        runner.calls = runner.unpriced = 2
+        self.assertEqual(runner.price(), "no price reported")
+        runner.calls, runner.cost = 3, 0.5
+        self.assertEqual(runner.price(), "estimated at $0.50 without 2 calls that report no price")
+        rows = [{"share": 1, "misses": [], "errors": [], "measures": {"credits": 0.75}}]
+        lines = ev.measure_lines([{"key": "s", "final": {"old": rows, "new": rows}}])
+        self.assertTrue(any(line.endswith("| 0.75 credits |") for line in lines))
+
+
 if __name__ == "__main__":
     unittest.main()

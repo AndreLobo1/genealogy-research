@@ -6,7 +6,7 @@ pass criteria. `fixtures/` holds inputs.
 
 ## Compare two versions
 
-`compare.py` runs the prompts with two versions of the skill and grades the answers. It needs the `claude` command with an active login. Calls count against your plan or bill.
+`compare.py` runs the prompts with two versions of the skill and grades the answers. It uses the `claude` command unless you name another agent. That command needs an active login. Calls count against your plan or bill.
 
 ```sh
 python3 evals/compare.py --list
@@ -25,6 +25,25 @@ The new version is your checkout unless you set `--new`. Use `--old none` to com
 - The first pass is one answer, so it can miss a change. Name the cases you work on with `--always 28`. They get every answer.
 - A gap under 10 points counts as chance. An error from the Fail list in most answers counts as worse.
 - The report also shows tokens, time, turns, cost and opened files per answer. They do not change the verdict. `results.json` keeps the values of each answer.
+
+### Use another agent
+
+Put the agent before the model name. The judge takes the same form, and the two can differ. A plain name is a Claude model.
+
+```sh
+python3 evals/compare.py --old main --out ~/skill-evals --model codex:MODEL --judge codex:MODEL
+python3 evals/compare.py --old main --out ~/skill-evals --model kiro:MODEL --judge opus
+```
+
+| Prefix | Command | What the report shows |
+|---|---|---|
+| none or `claude:` | `claude` | Tokens, time, turns, cost and opened files |
+| `codex:` | `codex` | Tokens, time and the files that its shell commands name |
+| `kiro:` | `kiro-cli` | Credits, time and opened files |
+
+- Each session starts without your personal settings, skills and memories. It can read only its own folder: the skill and `fixtures/`.
+- Codex reads files with shell commands. Its sandbox blocks writes, the network and your other files.
+- Compare two versions within one agent and with one judge. Scores from different agents or judges do not compare the skill.
 
 The report in `--out` lists each case and the checks the new version missed. Finished answers stay in a cache, so a stopped run continues where it ended.
 
