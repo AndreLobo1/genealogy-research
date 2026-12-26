@@ -40,9 +40,13 @@ python3 evals/compare.py --old main --out ~/skill-evals --model kiro:MODEL --jud
 | none or `claude:` | `claude` | Tokens, time, turns, cost and opened files |
 | `codex:` | `codex` | Tokens, time and the files that its shell commands name |
 | `kiro:` | `kiro-cli` | Credits, time and opened files |
+| `cursor:` | `cursor-agent` | Tokens, time and opened files |
+| `antigravity:` | `agy` | Tokens, time and opened files |
 
-- Each session starts without your personal settings, skills and memories. It can read only its own folder: the skill and `fixtures/`.
+- A session cannot write, run other commands or read the criteria. It reads its own folder: the skill and `fixtures/`.
+- Personal settings, skills and memories stay out, except where noted below.
 - Codex reads files with shell commands. Its sandbox blocks writes, the network and your other files.
+- Cursor still sees the names and descriptions of your personal skills, the same for both versions. It cannot open anything in your home folder.
 - Compare two versions within one agent and with one judge. Scores from different agents or judges do not compare the skill.
 
 The report in `--out` lists each case and the checks the new version missed. Finished answers stay in a cache, so a stopped run continues where it ended.

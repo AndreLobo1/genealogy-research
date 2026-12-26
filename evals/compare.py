@@ -284,6 +284,35 @@ def ask_codex(prompt: str, cwd: Path, model: str, schema: dict | None = None, re
     return reply
 
 
+def write_config(path: Path, value: dict) -> None:
+    """Write a settings file in one step, because several sessions share the folder."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(f".{threading.get_ident()}.tmp")
+    partial.write_text(json.dumps(value), encoding="utf-8")
+    partial.replace(path)
+
+
+def ask_for_json(prompt: str, schema: dict | None) -> str:
+    return f"{prompt}\n\nReply with JSON only. It must match this schema:\n{json.dumps(schema)}" if schema else prompt
+
+
+def inside(paths: list[str], cwd: Path) -> list[str]:
+    """Return each path once, relative to `cwd` where possible."""
+    root = cwd.resolve()
+    full = [(root / p).resolve() for p in paths]
+    return list(dict.fromkeys(str(p.relative_to(root)) if p.is_relative_to(root) else str(p) for p in full))
+
+
+def closed_folders(cwd: Path) -> list[Path]:
+    """Return the folders to block by name: the home folder, this checkout and the other version of the skill."""
+    root = cwd.resolve()
+    folders = [Path.home().resolve(), ROOT, *(p for p in sorted(root.parent.iterdir()) if p.is_dir() and p != root)]
+    for folder in folders:
+        if root.is_relative_to(folder):
+            raise Stopped(f"the temporary folder is inside {folder}. Set TMPDIR to a folder outside it")
+    return folders
+
+
 def ask_kiro(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
     """Run one fresh Kiro session with an agent that has no shell, network, steering or files outside `cwd`."""
     name = "reader" if read else "writer"
@@ -292,15 +321,9 @@ def ask_kiro(prompt: str, cwd: Path, model: str, schema: dict | None = None, rea
     agent = {"name": name, "description": "Assistant", "prompt": "Follow the user's request.", "tools": tools,
              "allowedTools": [], "mcpServers": {}, "includeMcpJson": False, "resources": [], "hooks": {},
              "toolsSettings": {tool: {"allowedPaths": ["./**"]} for tool in tools}}
-    path = cwd / ".kiro" / "agents" / f"{name}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(f".{threading.get_ident()}.tmp")
-    partial.write_text(json.dumps(agent), encoding="utf-8")
-    partial.replace(path)
-    if schema:
-        prompt += f"\n\nReply with JSON only. It must match this schema:\n{json.dumps(schema)}"
+    write_config(cwd / ".kiro" / "agents" / f"{name}.json", agent)
     events, problem, _ = run_agent(["kiro-cli", "chat", "--output-format", "stream-json", "--agent-engine", "v2",
-                                    "--agent", name, "--model", model], prompt, cwd)
+                                    "--agent", name, "--model", model], ask_for_json(prompt, schema), cwd)
     ends = [e["data"] for e in events if e.get("type") == "runFinished"]
     if not ends or ends[-1].get("status") != "success":
         raise Stopped(problem)
@@ -320,13 +343,71 @@ def ask_kiro(prompt: str, cwd: Path, model: str, schema: dict | None = None, rea
     if schema:
         reply["structured_output"] = read_grades(reply["result"])
     if read:
-        root = cwd.resolve()
-        paths = [(root / p).resolve() for p in opened]
-        reply["files"] = list(dict.fromkeys(str(p.relative_to(root)) if p.is_relative_to(root) else str(p) for p in paths))
+        reply["files"] = inside(opened, cwd)
     return reply
 
 
-AGENTS = {"claude": ask_claude, "codex": ask_codex, "kiro": ask_kiro}
+def ask_cursor(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
+    """Run one fresh Cursor session that can only read, and not in the closed folders."""
+    deny = ["Shell(*)", "Write(**)", "WebFetch(*)", "Mcp(*:*)"]
+    deny += [f"Read({folder}/**)" for folder in closed_folders(cwd)] if read else ["Read(**)"]
+    write_config(cwd / ".cursor" / "cli.json", {"permissions": {"allow": ["Read(**)"] if read else [], "deny": deny}})
+    events, problem, _ = run_agent(["cursor-agent", "-p", "--output-format", "stream-json", "--mode", "ask", "--trust",
+                                    "--model", model], ask_for_json(prompt, schema), cwd)
+    ends = [e for e in events if e.get("type") == "result"]
+    if not ends or ends[-1].get("is_error"):
+        raise Stopped(problem)
+    text, opened = "", []
+    for event in events:
+        if event.get("type") == "assistant":
+            text += "".join(part.get("text", "") for part in event["message"]["content"])
+        elif event.get("type") == "tool_call":
+            text = ""  # Text before a tool call is not the final message.
+            done = ((event["tool_call"].get("readToolCall") or {}).get("result") or {}).get("success")
+            opened += [done["path"]] if done else []
+    usage = ends[-1].get("usage") or {}
+    reply = {"result": text, "duration_ms": ends[-1]["duration_ms"], "usage": {
+        "input_tokens": usage.get("inputTokens"), "cache_read_input_tokens": usage.get("cacheReadTokens"),
+        "cache_creation_input_tokens": usage.get("cacheWriteTokens"), "output_tokens": usage.get("outputTokens")}}
+    if schema:
+        reply["structured_output"] = read_grades(text)
+    if read:
+        reply["files"] = inside(opened, cwd)
+    return reply
+
+
+def ask_antigravity(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
+    """Run one fresh Antigravity session that can only read, and not in the closed folders."""
+    # Other paths outside `cwd` need an approval that no one can give here, so that session stops.
+    deny = [f"{action}(*)" for action in ("command", "unsandboxed", "write_file", "mcp", "read_url", "execute_url", "download_url")]
+    deny += [f"read_file({folder})" for folder in closed_folders(cwd)] if read else ["read_file(*)"]
+    command = ["agy", "--output-format", "stream-json", "--no-server", "--disable-slash-commands", "--model", model,
+               "--settings", json.dumps({"agentMode": "", "allowNonWorkspaceAccess": False,
+                                         "permissions": {"allow": [], "deny": deny}})]
+    if schema:
+        command += ["--json-schema", json.dumps(schema)]
+    events, problem, _ = run_agent([*command, "-p", prompt], "", cwd)
+    ends = [e["result"] for e in events if e.get("event") == "result"]
+    if not ends or ends[-1].get("status") != "SUCCESS" or not (ends[-1].get("response") or "").strip():
+        raise Stopped(problem)
+    end = ends[-1]
+    reply = {"result": end["response"], "duration_ms": end["duration_seconds"] * 1000}
+    usage = end.get("usage") or {}
+    if "input_tokens" in usage:  # Antigravity counts cached tokens as input. Claude lists them apart.
+        cached = usage.get("cache_read_tokens", 0)
+        reply["usage"] = {"input_tokens": usage["input_tokens"] - cached, "cache_read_input_tokens": cached,
+                          "output_tokens": usage.get("output_tokens")}
+    if schema:
+        reply["structured_output"] = read_grades(json.dumps(end.get("structured_output")))
+    if read:
+        steps = [e["step_update"] for e in events if e.get("event") == "step_update"]
+        reply["files"] = inside([s["tool_info"]["parameters"]["Path"] for s in steps
+                                 if s.get("tool_name") == "read_file" and s.get("state") == "DONE"], cwd)
+    return reply
+
+
+AGENTS = {"claude": ask_claude, "codex": ask_codex, "kiro": ask_kiro, "cursor": ask_cursor,
+          "antigravity": ask_antigravity}
 
 
 def ask_agent(prompt: str, cwd: Path, model: str, schema: dict | None = None, read: bool = False) -> dict:
@@ -577,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--new", default="worktree", help="Git ref of the changed skill (default: files in this checkout)")
     ap.add_argument("--out", type=Path, help="Folder outside this checkout for answers and reports")
     ap.add_argument("--only", action="append", default=[], metavar="PREFIX", help="Run scenarios that start with this text")
-    ap.add_argument("--model", default="sonnet", help="Model that answers (default: sonnet). Use codex:MODEL or kiro:MODEL for another agent")
+    ap.add_argument("--model", default="sonnet", help="Model that answers (default: sonnet). Put codex:, kiro:, cursor: or antigravity: first for another agent")
     ap.add_argument("--judge", default="opus", help="Model that judges (default: opus). Takes the same prefixes as --model")
     ap.add_argument("--repeats", type=int, default=5, help="Fresh answers per version if the first pass differs (default: 5)")
     ap.add_argument("--more", type=int, default=15,

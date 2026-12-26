@@ -4,7 +4,7 @@ This history covers changes to the skill since March 2026. You can read it offli
 
 ## 2026-12-26
 
-- The eval runner can now use Codex or Kiro for the answers, the grades or both. Write `--model codex:MODEL` or `--judge kiro:MODEL`. A session reads only its own folder and loads no personal settings.
+- The eval runner can now use Codex, Kiro, Cursor or Antigravity for the answers, the grades or both. Write `--model codex:MODEL` or `--judge kiro:MODEL`. No session can write files or read the criteria.
 
 ## 2026-12-24
 

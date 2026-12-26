@@ -381,10 +381,80 @@ class TestOtherAgents(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(ev.read_grades(text))
 
+    def cursor(self, text="Done", error=False):
+        def said(words):
+            return {"type": "assistant", "message": {"content": [{"type": "text", "text": words}]}}
+
+        def tool(name, **result):
+            return {"type": "tool_call", "subtype": "completed", "tool_call": {name: {"args": {}, "result": result}}}
+
+        return [{"type": "system"}, said("Reading."), tool("globToolCall", success={"files": ["./skill/SKILL.md"]}),
+                tool("readToolCall", success={"path": str(self.cwd / "skill/SKILL.md")}),
+                tool("readToolCall", error={"errorMessage": "denied"}), said(text),
+                {"type": "result", "is_error": error, "result": f"Reading.{text}", "duration_ms": 2000,
+                 "usage": {"inputTokens": 40, "cacheReadTokens": 60, "cacheWriteTokens": 0, "outputTokens": 7}}]
+
+    def antigravity(self, text="Done", status="SUCCESS", **more):
+        def step(state, path):
+            return {"event": "step_update", "step_update": {"state": state, "step_type": "tool", "tool_name": "read_file",
+                                                            "tool_info": {"parameters": {"Path": path}}}}
+
+        path = str(self.cwd / "skill/SKILL.md")
+        return [{"event": "init", "init": {}}, step("ACTIVE", path), step("DONE", path), step("ERROR", "/etc/hosts"),
+                {"event": "result", "result": {"status": status, "response": text, "duration_seconds": 2.0, "num_turns": 1, "usage": {
+                    "input_tokens": 100, "cache_read_tokens": 60, "output_tokens": 7}, **more}}]
+
+    def test_cursor_reply_effort_and_limits(self):
+        (self.cwd / "new").mkdir()
+        (self.cwd / "old").mkdir()
+        folder = self.cwd
+        self.cwd = folder / "new"
+        reply, command, _ = self.ask("cursor:m", self.cursor(), read=True)
+        self.assertEqual(reply["result"], "Done")
+        self.assertEqual(ev.measure(reply), {"input_tokens": 40, "cache_write_tokens": 0, "cache_read_tokens": 60,
+                                             "output_tokens": 7, "seconds": 2.0, "files": ["skill/SKILL.md"]})
+        self.assertEqual(command[command.index("--mode") + 1], "ask")
+        self.assertFalse({"--force", "--yolo", "--approve-mcps"} & set(command))
+        rules = json.loads((self.cwd / ".cursor/cli.json").read_text())["permissions"]
+        for rule in ("Shell(*)", "Write(**)", "WebFetch(*)", "Mcp(*:*)", f"Read({folder / 'old'}/**)", f"Read({ev.ROOT}/**)",
+                     f"Read({Path.home().resolve()}/**)"):
+            self.assertIn(rule, rules["deny"])
+        self.assertNotIn(f"Read({self.cwd}/**)", rules["deny"])
+
+    def test_cursor_judge_reads_nothing(self):
+        reply, _, prompt = self.ask("cursor:m", self.cursor(json.dumps(self.GRADES)), schema=ev.SCHEMA)
+        self.assertEqual(reply["structured_output"], self.GRADES)
+        self.assertIn('"happened"', prompt)
+        rules = json.loads((self.cwd / ".cursor/cli.json").read_text())["permissions"]
+        self.assertEqual((rules["allow"], "Read(**)" in rules["deny"]), ([], True))
+
+    def test_antigravity_reply_effort_and_limits(self):
+        reply, command, _ = self.ask("antigravity:m", self.antigravity(), read=True)
+        self.assertEqual(ev.measure(reply), {"input_tokens": 40, "cache_read_tokens": 60, "output_tokens": 7, "seconds": 2.0,
+                                             "files": ["skill/SKILL.md"]})
+        self.assertEqual(command[-2:], ["-p", "Hi"])
+        self.assertNotIn("--dangerously-skip-permissions", command)
+        given = json.loads(command[command.index("--settings") + 1])
+        self.assertEqual((given["agentMode"], given["allowNonWorkspaceAccess"], given["permissions"]["allow"]), ("", False, []))
+        for rule in ("command(*)", "write_file(*)", "read_url(*)", "mcp(*)", f"read_file({ev.ROOT})"):
+            self.assertIn(rule, given["permissions"]["deny"])
+
+    def test_antigravity_judge_uses_the_schema(self):
+        reply, command, _ = self.ask("antigravity:m", self.antigravity(structured_output=self.GRADES), schema=ev.SCHEMA)
+        self.assertEqual(reply["structured_output"], self.GRADES)
+        self.assertEqual(json.loads(command[command.index("--json-schema") + 1]), ev.SCHEMA)
+        self.assertIn("read_file(*)", json.loads(command[command.index("--settings") + 1])["permissions"]["deny"])
+
+    def test_a_session_inside_a_closed_folder_stops(self):
+        with mock.patch.object(ev.Path, "home", return_value=self.cwd.parent), self.assertRaises(ev.Stopped):
+            ev.closed_folders(self.cwd)
+
     def test_failures_stop_the_run(self):
         for model, events, given in (("codex:m", self.codex(), {"code": 1}), ("codex:m", self.codex()[:-1], {}),
                                      ("codex:m", self.codex(), {"installed": False}), ("kiro:m", self.kiro(status="error"), {}),
-                                     ("kiro:m", self.kiro()[:-1], {})):
+                                     ("kiro:m", self.kiro()[:-1], {}), ("cursor:m", self.cursor(error=True), {}),
+                                     ("cursor:m", self.cursor()[:-1], {}), ("antigravity:m", self.antigravity(""), {}),
+                                     ("antigravity:m", self.antigravity(status="ERROR"), {})):
             with self.subTest(model=model, given=given), self.assertRaises(ev.Stopped):
                 self.ask(model, events, **given)
 
