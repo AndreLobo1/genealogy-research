@@ -209,7 +209,7 @@ Reviewed: 2026-12-01.
 
 ### Single-Source Reliance
 - One index entry is a lead, not a conclusion
-- "Proven" has no mechanical source-count minimum: it requires reasonably exhaustive research, complete citations, analysis/correlation, conflict resolution, and a sound written conclusion
+- One record is not "Proven", even an original one. "Proven" needs two independent chains or a rigorous indirect proof argument, plus reasonably exhaustive research, complete citations, conflict resolution and a sound written conclusion. Counting sources alone does not meet it
 - Even original documents can contain errors (scribe mistakes, informant inaccuracies); evaluate each information item and informant
 - Multiple databases may repeat the same underlying record and are not independent corroboration
 

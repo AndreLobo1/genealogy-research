@@ -31,9 +31,9 @@ evidence_level: proven   # proven | probable | possible | unresolved | disproven
 ## Biographical Data
 | Field | Value | Source | Status |
 |-------|-------|--------|--------|
-| Birth | 1879-03-15, Korzeniówka | Geneteka index + register image, Dołubowo, act #28, 1879 | Proven |
-| Baptism | 1879-03-17 | same source | Proven |
-| Marriage | 1902-11-26 | SzukajWArchiwach, Boćki, act #39, 1902 | Proven |
+| Birth | 1879-03-15, Korzeniówka | Geneteka index + register image, Dołubowo, act #28, 1879 | Probable |
+| Baptism | 1879-03-17 | same source | Probable |
+| Marriage | 1902-11-26 | SzukajWArchiwach, Boćki, act #39, 1902 | Probable |
 | Death | ~1945 | family oral history | Possible |
 
 ## Parents
@@ -167,7 +167,7 @@ evidence_level: probable
 ## Evidence
 | Claim | Source | Status |
 |-------|--------|--------|
-| Family left village X | Passenger manifest, ship Y, line 12 | Proven |
+| Family left village X | Passenger manifest, ship Y, line 12 | Probable |
 
 ## Effects on research
 - [Which parish/archive/jurisdiction to search after this event]
@@ -237,7 +237,7 @@ Maintain this file at the project root:
 ## Key Findings
 | Finding | Status | Source | Date Found |
 |---------|---------------|--------|------------|
-| X is son of Y | Proven | Birth record, act #N | 2026-03-22 |
+| X is son of Y | Probable | Birth record, act #N | 2026-03-22 |
 | A married B | Probable | Index only, no scan | 2026-03-22 |
 
 ## Unresolved Questions
